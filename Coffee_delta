@@ -1,0 +1,551 @@
+
+// --- 1. PARAMETERS & SUITABILITY FUNCTIONS ---
+var getSuitability = function(image, min, opMin, opMax, max) {
+  return image.expression(
+    "(i <= min || i >= max) ? 0 :" + 
+    "(i >= opMin && i <= opMax) ? 100 :" +
+    "(i > min && i < opMin) ? ((i - min) / (opMin - min)) * 100 :" +
+    "(i > opMax && i < max) ? ((max - i) / (max - opMax)) * 100 : 0",
+    {'i': image, 'min': min, 'opMin': opMin, 'opMax': opMax, 'max': max}
+  ).toFloat(); 
+};
+
+// --- 2. BASE PHYSICAL LAYERS (IMMUTABLE CONSTRAINTS) ---
+var soilDepth = ee.Image("projects/thesis-488210/assets/BDRICM_M_250m_ll");
+var suitSoil = getSuitability(soilDepth, 40, 100, 200, 1000);
+
+var worldCover = ee.Image("ESA/WorldCover/v200/2021");
+var landMask = worldCover.remap([50, 70, 80, 90, 95], [0, 0, 0, 0, 0], 1);
+
+var wdpa = ee.FeatureCollection("WCMC/WDPA/current/polygons");
+var protectedAreas = wdpa.filter(ee.Filter.inList('IUCN_CAT', ['Ia', 'Ib', 'II', 'III']));
+var paMask = ee.Image(1).byte().paint(protectedAreas, 0);
+
+var nasadem = ee.Image("NASA/NASADEM_HGT/001");
+var slope = ee.Terrain.slope(nasadem.select('elevation'));
+var suitSlope = getSuitability(slope, -1, 0, 8, 30);
+
+var clay = ee.Image("projects/soilgrids-isric/clay_mean").select('clay_5-15cm_mean').divide(10);
+var sand = ee.Image("projects/soilgrids-isric/sand_mean").select('sand_5-15cm_mean').divide(10);
+var silt = ee.Image("projects/soilgrids-isric/silt_mean").select('silt_5-15cm_mean').divide(10);
+var ph = ee.Image("projects/soilgrids-isric/phh2o_mean").select('phh2o_5-15cm_mean').divide(10);
+var suitPH = getSuitability(ph, 4.5, 5.5, 6.5, 7.5);
+
+var suitTexture = ee.Image().expression(
+  // -------------------------------------------------------------
+  // EXCLUSIONS: Kill the specifically unsuitable classes first
+  // -------------------------------------------------------------
+  "(clay >= 40 && silt >= 40) ? 0 : " +  // Class 2: Silty Clay
+  "(sand >= 85) ? 0 : " + // Class 12: Sand
+  "(sand >= 70 && clay <= 15) ? 0 : " + // Class 11: Loamy Sand
+
+  // -------------------------------------------------------------
+  // OPTIMAL CLASSES (1, 3, 5, 6, 7, 8, 10) -> Score: 100
+  // -------------------------------------------------------------
+  "(clay >= 40 && sand <= 45 && silt < 40) ? 100 : " + // Class 1: Clay
+  "(clay >= 35 && sand >= 45) ? 100 : " + // Class 3: Sandy Clay
+  "(clay >= 27 && clay < 40 && sand > 20 && sand <= 45) ? 100 : " + // Class 4: Clay Loam
+  "(clay >= 27 && clay < 40 && sand <= 20) ? 100 : " + // Class 5: Silty Clay Loam
+  "(clay >= 7 && clay < 27 && silt >= 28 && silt < 50 && sand <= 52) ? 100 : " + // Class 7: Loam
+  "(silt >= 50 && clay >= 12 && clay < 27) ? 100 : " + // Class 8: Silty Loam (Part 1)
+  "(silt >= 50 && silt < 80 && clay < 12) ? 100 : " + // Class 8: Silty Loam (Part 2)
+  "(silt >= 80 && clay < 12) ? 100 : " + // Class 10: Silt
+
+  // -------------------------------------------------------------
+  // ABSOLUTE / MARGINAL CLASSES (9) -> Score: 33
+  // -------------------------------------------------------------
+  "(clay <= 20 && sand > 52 && sand <= 85) ? 33 : " + // Class 9: Sandy Loam (Absolute)
+    "(clay >= 20 && clay < 35 && sand > 45) ? 33 : " + // Class 6: Sandy Clay Loam (Absolute)
+
+  // -------------------------------------------------------------
+  // CATCH-ALL: Strictly enforce 0 for anything that slipped through
+  // -------------------------------------------------------------
+  "0",
+  {'clay': clay, 'sand': sand, 'silt': silt}
+).toFloat();
+
+var physicalSuitability = ee.ImageCollection([suitSoil, suitSlope, suitTexture]).min();
+var validBaseArea = landMask.and(paMask).and(physicalSuitability.gt(0));
+
+
+// --- 3. BASELINE CLIMATE PROCESSING (2000-2023) ---
+var tc2000 = ee.ImageCollection("IDAHO_EPSCOR/TERRACLIMATE").filterDate('2000-01-01', '2023-12-31');
+
+var monthlyTC_Base = ee.ImageCollection.fromImages(ee.List.sequence(1, 12).map(function(m) {
+  var monthCol = tc2000.filter(ee.Filter.calendarRange(m, m, 'month'));
+  var tmin = monthCol.select('tmmn').mean().multiply(0.1);
+  var tmax = monthCol.select('tmmx').mean().multiply(0.1);
+  var tmean = tmin.add(tmax).divide(2).rename('tmean');
+  var pr = monthCol.select('pr').mean();
+  var pet = monthCol.select('pet').mean().multiply(0.1);
+  return ee.Image().addBands([tmin.rename('tmin'), tmean, pr.rename('pr'), pet.rename('pet')]).set('month', m);
+}));
+
+var annualPr_Base = monthlyTC_Base.select('pr').sum();
+
+var suitTempAnn_Base = getSuitability(monthlyTC_Base.select('tmean').mean(), 12, 17, 22, 28);
+var suitTempMin_Base = getSuitability(monthlyTC_Base.select('tmin').min(), 6, 10, 19, 23);
+var suitPrecip_Base = getSuitability(annualPr_Base, 750, 1400, 1800, 4200);
+
+var dryMonthCounter_Base = monthlyTC_Base.map(function(img) { return img.select('pr').lt(img.select('pet').multiply(0.5)); }).sum();
+var suitDrySeason_Base = getSuitability(dryMonthCounter_Base, -1, 1, 5, 7);
+
+var era5RH = ee.ImageCollection("ECMWF/ERA5_LAND/MONTHLY_AGGR").filterDate('2000-01-01', '2023-12-31').map(function(img) {
+  var tMean = img.select('temperature_2m').subtract(273.15);
+  var tDew = img.select('dewpoint_temperature_2m').subtract(273.15);
+  return img.expression('100*(exp((17.625*td)/(243.04+td))/exp((17.625*t)/(243.04+t)))', {'t': tMean, 'td': tDew}).rename('rh');
+});
+var suitRH = getSuitability(era5RH.select('rh').min(), 20, 40, 70, 90);
+
+var thermalSuit_Base = ee.ImageCollection([suitTempAnn_Base, suitTempMin_Base]).min();
+var moistureSuit_Base = ee.ImageCollection([suitPrecip_Base, suitDrySeason_Base, suitRH]).min();
+
+// Absolute viability requires the ENTIRE score to be strictly > 0
+var rawNatSuit_Base = ee.ImageCollection([physicalSuitability, thermalSuit_Base, moistureSuit_Base, suitPH]).min();
+var absViability_Base = validBaseArea.and(rawNatSuit_Base.gt(0));
+var natSuit_Base = rawNatSuit_Base.updateMask(absViability_Base);
+
+
+// --- 4. FUTURE CLIMATE PROCESSING (2050 SSP5-8.5 DELTA METHOD) ---
+var cmipHist = ee.ImageCollection('NASA/GDDP-CMIP6').filter(ee.Filter.eq('model', 'MPI-ESM1-2-HR')).filter(ee.Filter.eq('scenario', 'historical')).filterDate('1995-01-01', '2014-12-31');
+var cmipFuture = ee.ImageCollection('NASA/GDDP-CMIP6').filter(ee.Filter.eq('model', 'MPI-ESM1-2-HR')).filter(ee.Filter.eq('scenario', 'ssp585')).filterDate('2041-01-01', '2070-12-31');
+
+var monthlyTC_Future = ee.ImageCollection.fromImages(ee.List.sequence(1, 12).map(function(m) {
+  var tc = monthlyTC_Base.filter(ee.Filter.eq('month', m)).first();
+  var hist = cmipHist.filter(ee.Filter.calendarRange(m, m, 'month')).mean();
+  var fut = cmipFuture.filter(ee.Filter.calendarRange(m, m, 'month')).mean();
+  
+  var deltaTmin = fut.select('tasmin').subtract(hist.select('tasmin'));
+  var deltaTmax = fut.select('tasmax').subtract(hist.select('tasmax'));
+  var deltaTmean = deltaTmin.add(deltaTmax).divide(2);
+  var deltaPr = fut.select('pr').divide(hist.select('pr').add(1e-6)).clamp(0, 3);
+  
+  var futureTmin = tc.select('tmin').add(deltaTmin);
+  var futureTmean = tc.select('tmean').add(deltaTmean).rename('tmean');
+  var futurePr = tc.select('pr').multiply(deltaPr).rename('pr');
+  
+  var petScalingFactor = deltaTmean.multiply(0.065).add(1); 
+  var futurePet = tc.select('pet').multiply(petScalingFactor).rename('pet');
+  
+  return ee.Image().addBands([futureTmin.rename('tmin'), futureTmean, futurePr, futurePet]).set('month', m);
+}));
+
+var annualPr_Fut = monthlyTC_Future.select('pr').sum();
+
+var suitTempAnn_Fut = getSuitability(monthlyTC_Future.select('tmean').mean(), 12, 17, 22, 28);
+var suitTempMin_Fut = getSuitability(monthlyTC_Future.select('tmin').min(), 6, 10, 19, 23);
+var suitPrecip_Fut = getSuitability(annualPr_Fut, 750, 1400, 1800, 4200);
+
+var dryMonthCounter_Fut = monthlyTC_Future.map(function(img) { return img.select('pr').lt(img.select('pet').multiply(0.5)); }).sum();
+var suitDrySeason_Fut = getSuitability(dryMonthCounter_Fut, -1, 1, 5, 7);
+
+var thermalSuit_Fut = ee.ImageCollection([suitTempAnn_Fut, suitTempMin_Fut]).min();
+var moistureSuit_Fut = ee.ImageCollection([suitPrecip_Fut, suitDrySeason_Fut, suitRH]).min(); 
+
+//Future viability requires the ENTIRE future score to be strictly > 0
+var rawNatSuit_Fut = ee.ImageCollection([physicalSuitability, thermalSuit_Fut, moistureSuit_Fut, suitPH]).min();
+var absViability_Fut = validBaseArea.and(rawNatSuit_Fut.gt(0));
+var natSuit_Fut = rawNatSuit_Fut.updateMask(absViability_Fut);
+
+// ==============================================================================
+// --- 4B. FUTURE CLIMATE PROCESSING (IRRIGATED SCENARIO) ---
+// ==============================================================================
+
+// 1. Calculate the local water budget available (Baseline Pr - Future Pr)
+var rawDeficit = annualPr_Base.subtract(annualPr_Fut).max(0);
+
+// Only apply if the moisture scores actually degraded AND it was viable in the baseline
+var precipDegraded = suitPrecip_Fut.lt(suitPrecip_Base).and(annualPr_Fut.lt(annualPr_Base));
+var drySeasonDegraded = suitDrySeason_Fut.lt(suitDrySeason_Base).and(dryMonthCounter_Fut.gt(dryMonthCounter_Base));
+var moistureDegraded = precipDegraded.or(drySeasonDegraded).and(absViability_Base);
+
+var localIrrigationBudget = rawDeficit.multiply(moistureDegraded);
+
+// 2. DYNAMIC DRY SEASON MAXIMIZATION
+var monthlyDeficits = monthlyTC_Future.map(function(img) {
+  var requiredPr = img.select('pet').multiply(0.5);
+  return requiredPr.subtract(img.select('pr')).max(0); 
+}).toBands(); 
+
+var lowerTriList = ee.List.sequence(1, 12).map(function(i) {
+  return ee.List.repeat(1, i).cat(ee.List.repeat(0, ee.Number(12).subtract(i)));
+});
+var lowerTriMat = ee.Image(ee.Array(lowerTriList));
+
+var sortedDeficits1D = monthlyDeficits.toArray().arraySort();
+var sortedDeficits2D = sortedDeficits1D.toArray(1); 
+var cumSum2D = lowerTriMat.matrixMultiply(sortedDeficits2D);
+var cumSum1D = cumSum2D.arrayProject([0]); 
+
+var affordableMonthsArray = cumSum1D.lte(localIrrigationBudget);
+var satisfiedMonths = affordableMonthsArray.arrayReduce(ee.Reducer.sum(), [0]).arrayProject([0]).arrayFlatten([['count']]);
+var effectiveDryMonths = ee.Image(12).subtract(satisfiedMonths);
+
+// 3. Recalculate Suitability
+// Create specific masks to ensure we only apply fixes to the specific variable that broke
+var strictlyPrecipDegraded = precipDegraded.and(absViability_Base);
+var strictlyDrySeasonDegraded = drySeasonDegraded.and(absViability_Base);
+
+// A. Revert Annual Precipitation Score ONLY if precipitation specifically degraded
+var suitPrecip_Irrig = ee.Image(suitPrecip_Fut).where(strictlyPrecipDegraded, suitPrecip_Base);
+
+// B. Calculate the continuous score based on the dynamically improved dry month count
+var calculatedDrySeason_Irrig = getSuitability(effectiveDryMonths, -1, 1, 5, 7);
+
+// C. Apply Dry Season Irrigation ONLY if the dry season specifically degraded
+var suitDrySeason_Irrig = ee.Image(suitDrySeason_Fut).where(
+  strictlyDrySeasonDegraded, 
+  calculatedDrySeason_Irrig.max(suitDrySeason_Base)
+);
+// 4. Final Irrigated Suitability
+var moistureSuit_Irrig = ee.ImageCollection([suitPrecip_Irrig, suitDrySeason_Irrig, suitRH]).min(); 
+
+//Irrigated viability requires the irrigated score strictly > 0
+//do NOT bind it to absViability_Base so climate expansion zones are preserved!
+var rawNatSuit_Irrig = ee.ImageCollection([physicalSuitability, thermalSuit_Fut, moistureSuit_Irrig, suitPH]).min();
+var absViability_Irrig = validBaseArea.and(rawNatSuit_Irrig.gt(0)); 
+var natSuit_Irrig = rawNatSuit_Irrig.updateMask(absViability_Irrig);
+
+// ==============================================================================
+// --- 5. DELTA CALCULATIONS (FUTURE - BASELINE) ---
+// ==============================================================================
+
+var deltaNatSuit = natSuit_Fut.unmask(0).subtract(natSuit_Base.unmask(0)).updateMask(absViability_Base.or(absViability_Fut));
+var deltaIrrigationBenefit = natSuit_Irrig.unmask(0).subtract(natSuit_Fut.unmask(0)).updateMask(absViability_Base);
+
+// ==============================================================================
+// --- 6. VISUALIZATION ---
+// ==============================================================================
+Map.setCenter(-46.5, -18.6, 7);
+
+Map.addLayer(natSuit_Base, {min: 0, max: 100, palette: ['#d7191c', '#fdae61', '#ffffbf', '#a6d96a', '#1a9641']}, '1. Baseline Nat Suitability', false);
+Map.addLayer(natSuit_Fut, {min: 0, max: 100, palette: ['#d7191c', '#fdae61', '#ffffbf', '#a6d96a', '#1a9641']}, '2. Future Nat Suitability (2050)', false);
+Map.addLayer(localIrrigationBudget.selfMask(), {min: 1, max: 300, palette: ['#ffffcc', '#a1dab4', '#41b6c4', '#2c7fb8', '#253494']}, '3. Future Irrigation Need (mm)', false);
+Map.addLayer(deltaNatSuit, {min: -100, max: 100, palette: ['#ca0020', '#f4a582', '#f7f7f7', '#92c5de', '#0571b0']}, '4. Delta Overall Suitability (Unirrigated)', false);
+Map.addLayer(deltaIrrigationBenefit.selfMask(), {min: 1, max: 50, palette: ['#f7fcf0', '#e0f3db', '#ccebc5', '#a8ddb5', '#7bccc4', '#4eb3d3', '#2b8cbe', '#08589e']}, '5. Benefit of Irrigation (Suitability Points Recovered)', true);
+
+// ==============================================================================
+// --- 7. EXPORTS TO GOOGLE DRIVE ---
+// ==============================================================================
+var globalExportRegion = ee.Geometry.Rectangle([-179.9, -60, 179.9, 60], 'EPSG:4326', false);
+var exportMask = landMask.and(paMask);
+
+// ---------------------------------------------------------
+// A. BASELINE COMPLETE STACK
+// ---------------------------------------------------------
+var baselineFullStack = ee.Image([
+  natSuit_Base.rename('baseline_overall_suitability'),
+  suitSoil.rename('score_soil_depth'),
+  suitSlope.rename('score_slope'),
+  suitTexture.rename('score_texture'),
+  suitPH.rename('score_ph'),
+  suitTempAnn_Base.rename('score_temp_annual'),
+  suitTempMin_Base.rename('score_temp_min'),
+  suitPrecip_Base.rename('score_precip_annual'),
+  suitDrySeason_Base.rename('score_dry_season'),
+  suitRH.rename('score_relative_humidity')
+]).toFloat().updateMask(exportMask);
+
+Export.image.toDrive({ 
+  image: baselineFullStack, description: 'Coffee_Baseline_Complete_Stack', 
+  folder: 'Thesis_Exports', scale: 4638, crs: 'EPSG:4326', region: globalExportRegion, maxPixels: 1e13, fileFormat: 'GeoTIFF'
+});
+
+// ---------------------------------------------------------
+// B. FUTURE COMPLETE STACK (2050)
+// ---------------------------------------------------------
+var futureFullStack = ee.Image([
+  natSuit_Fut.rename('future_overall_suitability'),
+  suitSoil.rename('score_soil_depth'),         
+  suitSlope.rename('score_slope'),             
+  suitTexture.rename('score_texture'),         
+  suitPH.rename('score_ph'),                   
+  suitTempAnn_Fut.rename('score_temp_annual'), 
+  suitTempMin_Fut.rename('score_temp_min'),    
+  suitPrecip_Fut.rename('score_precip_annual'),
+  suitDrySeason_Fut.rename('score_dry_season'),
+  suitRH.rename('score_relative_humidity')     
+]).toFloat().updateMask(exportMask);
+
+Export.image.toDrive({ 
+  image: futureFullStack, description: 'Coffee_Future_Complete_Stack', 
+  folder: 'Thesis_Exports', scale: 4638, crs: 'EPSG:4326', region: globalExportRegion, maxPixels: 1e13, fileFormat: 'GeoTIFF'
+});
+
+// ---------------------------------------------------------
+// C. DELTAS COMPLETE STACK
+// ---------------------------------------------------------
+var viabilityShift = ee.Image(0)
+  .where(absViability_Base.and(absViability_Fut.not()), 1) // 1 = Lost
+  .where(absViability_Base.not().and(absViability_Fut), 2) // 2 = Gained
+  .where(absViability_Base.and(absViability_Fut), 3)       // 3 = Retained
+  .updateMask(absViability_Base.or(absViability_Fut)); 
+
+var calcEffectiveDelta = function(futImg, baseImg) {
+  var maskedFut = futImg.updateMask(absViability_Fut).unmask(0);
+  var maskedBase = baseImg.updateMask(absViability_Base).unmask(0);
+  return maskedFut.subtract(maskedBase);
+};
+
+var deltaFullStack = ee.Image([
+  viabilityShift.rename('viability_shift_class'),
+  deltaNatSuit.rename('delta_overall_suitability'),
+  localIrrigationBudget.rename('irrigation_need_mm'), 
+  calcEffectiveDelta(suitTempAnn_Fut, suitTempAnn_Base).rename('delta_temp_annual'),
+  calcEffectiveDelta(suitTempMin_Fut, suitTempMin_Base).rename('delta_temp_min'),
+  calcEffectiveDelta(suitPrecip_Fut, suitPrecip_Base).rename('delta_precip_annual'),
+  calcEffectiveDelta(suitDrySeason_Fut, suitDrySeason_Base).rename('delta_dry_season')
+]).toFloat().updateMask(exportMask).updateMask(absViability_Base.or(absViability_Fut)); 
+
+Export.image.toDrive({ 
+  image: deltaFullStack, description: 'Coffee_Deltas_Complete_Stack', 
+  folder: 'Thesis_Exports', scale: 4638, crs: 'EPSG:4326', region: globalExportRegion, maxPixels: 1e13, fileFormat: 'GeoTIFF'
+});
+
+// ---------------------------------------------------------
+// D. FAST STATS: VIABILITY SHIFT COUNTS (CSV)
+// ---------------------------------------------------------
+var pixelCounts = viabilityShift.rename('viability_shift_class').reduceRegion({
+  reducer: ee.Reducer.frequencyHistogram(), geometry: globalExportRegion, scale: 4638, maxPixels: 1e13, tileScale: 4 
+});
+var classCountsDict = ee.Dictionary(pixelCounts.get('viability_shift_class'));
+var statsFC = ee.FeatureCollection([ee.Feature(null, classCountsDict)]);
+
+Export.table.toDrive({
+  collection: statsFC, description: 'Coffee_Viability_Shift_Pixel_Counts', folder: 'Thesis_Exports', fileFormat: 'CSV'
+});
+
+// ---------------------------------------------------------
+// E. FAST STATS: SUITABILITY QUALITY & MEANS (CSV)
+// ---------------------------------------------------------
+var classifySuitability = function(suitImage) {
+  return ee.Image(0)
+    .where(suitImage.gt(0).and(suitImage.lt(25)), 1)   
+    .where(suitImage.gte(25).and(suitImage.lt(50)), 2)  
+    .where(suitImage.gte(50).and(suitImage.lt(75)), 3)  
+    .where(suitImage.gte(75), 4)                        
+    .updateMask(suitImage.gt(0)); // Redundant but safe
+};
+
+var baseClassified = classifySuitability(natSuit_Base).rename('base_class');
+var futClassified = classifySuitability(natSuit_Fut).rename('fut_class');
+
+var baseHistogram = baseClassified.reduceRegion({ reducer: ee.Reducer.frequencyHistogram(), geometry: globalExportRegion, scale: 4638, maxPixels: 1e13, tileScale: 4 });
+var futHistogram = futClassified.reduceRegion({ reducer: ee.Reducer.frequencyHistogram(), geometry: globalExportRegion, scale: 4638, maxPixels: 1e13, tileScale: 4 });
+
+var baseMean = natSuit_Base.rename('suitability_score').reduceRegion({ reducer: ee.Reducer.mean(), geometry: globalExportRegion, scale: 4638, maxPixels: 1e13, tileScale: 4 });
+var futMean = natSuit_Fut.rename('suitability_score').reduceRegion({ reducer: ee.Reducer.mean(), geometry: globalExportRegion, scale: 4638, maxPixels: 1e13, tileScale: 4 });
+
+var baseGroupedInput = natSuit_Base.rename('score').addBands(baseClassified);
+var futGroupedInput = natSuit_Fut.rename('score').addBands(futClassified);
+
+var baseGroupedOutput = baseGroupedInput.reduceRegion({ reducer: ee.Reducer.mean().group({groupField: 1, groupName: 'class'}), geometry: globalExportRegion, scale: 4638, maxPixels: 1e13, tileScale: 4 });
+var futGroupedOutput = futGroupedInput.reduceRegion({ reducer: ee.Reducer.mean().group({groupField: 1, groupName: 'class'}), geometry: globalExportRegion, scale: 4638, maxPixels: 1e13, tileScale: 4 });
+
+var formatGroups = function(groupList) {
+  var list = ee.List(groupList);
+  var keys = list.map(function(item) { return ee.Number(ee.Dictionary(item).get('class')).int().format('%d'); });
+  var values = list.map(function(item) { return ee.Dictionary(item).get('mean'); });
+  var defaultDict = ee.Dictionary({'1': null, '2': null, '3': null, '4': null});
+  return defaultDict.combine(ee.Dictionary.fromLists(keys, values), true);
+};
+
+var baseBucketMeans = formatGroups(baseGroupedOutput.get('groups'));
+var futBucketMeans = formatGroups(futGroupedOutput.get('groups'));
+
+var qualityStatsDict = ee.Dictionary({
+  'Baseline_Mean_Score_Overall': baseMean.get('suitability_score'), 
+  'Future_Mean_Score_Overall': futMean.get('suitability_score'),
+  
+  'Baseline_Mean_Score_Low_1': baseBucketMeans.get('1'),
+  'Baseline_Mean_Score_Avg_2': baseBucketMeans.get('2'),
+  'Baseline_Mean_Score_AbvAvg_3': baseBucketMeans.get('3'),
+  'Baseline_Mean_Score_High_4': baseBucketMeans.get('4'),
+  'Future_Mean_Score_Low_1': futBucketMeans.get('1'),
+  'Future_Mean_Score_Avg_2': futBucketMeans.get('2'),
+  'Future_Mean_Score_AbvAvg_3': futBucketMeans.get('3'),
+  'Future_Mean_Score_High_4': futBucketMeans.get('4'),
+
+  'Baseline_Pixels_Low_1': ee.Dictionary(baseHistogram.get('base_class')).get('1'),
+  'Baseline_Pixels_Avg_2': ee.Dictionary(baseHistogram.get('base_class')).get('2'),
+  'Baseline_Pixels_AbvAvg_3': ee.Dictionary(baseHistogram.get('base_class')).get('3'),
+  'Baseline_Pixels_High_4': ee.Dictionary(baseHistogram.get('base_class')).get('4'),
+  'Future_Pixels_Low_1': ee.Dictionary(futHistogram.get('fut_class')).get('1'),
+  'Future_Pixels_Avg_2': ee.Dictionary(futHistogram.get('fut_class')).get('2'),
+  'Future_Pixels_AbvAvg_3': ee.Dictionary(futHistogram.get('fut_class')).get('3'),
+  'Future_Pixels_High_4': ee.Dictionary(futHistogram.get('fut_class')).get('4')
+});
+
+var qualityStatsFC = ee.FeatureCollection([ee.Feature(null, qualityStatsDict)]);
+
+Export.table.toDrive({ collection: qualityStatsFC, description: 'Coffee_Suitability_Quality_Shifts_Extended', folder: 'Thesis_Exports', fileFormat: 'CSV' });
+
+// ---------------------------------------------------------
+// F. FUTURE IRRIGATED COMPLETE STACK (2050)
+// ---------------------------------------------------------
+var futureIrrigatedStack = ee.Image([
+  natSuit_Irrig.rename('future_irrigated_overall_suitability'),
+  suitSoil.rename('score_soil_depth'),            
+  suitSlope.rename('score_slope'),                
+  suitTexture.rename('score_texture'),            
+  suitPH.rename('score_ph'),                      
+  suitTempAnn_Fut.rename('score_temp_annual'),    
+  suitTempMin_Fut.rename('score_temp_min'),       
+  suitPrecip_Irrig.rename('score_precip_annual'), 
+  suitDrySeason_Irrig.rename('score_dry_season'), 
+  suitRH.rename('score_relative_humidity')        
+]).toFloat().updateMask(exportMask); 
+
+Export.image.toDrive({ 
+  image: futureIrrigatedStack, description: 'Coffee_Future_IRRIGATED_Complete_Stack', 
+  folder: 'Thesis_Exports', scale: 4638, crs: 'EPSG:4326', region: globalExportRegion, maxPixels: 1e13, fileFormat: 'GeoTIFF'
+});
+
+// ---------------------------------------------------------
+// G. IRRIGATION BENEFIT DELTA MAP
+// ---------------------------------------------------------
+var irrigationBenefitStack = ee.Image([
+  deltaIrrigationBenefit.rename('delta_irrigation_benefit_points'),
+  localIrrigationBudget.rename('irrigation_need_mm') 
+]).toFloat().updateMask(exportMask).updateMask(absViability_Base); 
+
+Export.image.toDrive({ 
+  image: irrigationBenefitStack, description: 'Coffee_Irrigation_Benefit_Delta', 
+  folder: 'Thesis_Exports', scale: 4638, crs: 'EPSG:4326', region: globalExportRegion, maxPixels: 1e13, fileFormat: 'GeoTIFF'
+});
+
+// ---------------------------------------------------------
+// H. FAST STATS: SPECIFIC IRRIGATION IMPACT (CSV)
+// ---------------------------------------------------------
+var irrigatedPixelsMask = moistureDegraded.and(absViability_Base);
+
+var irrigatedPixelCount = irrigatedPixelsMask.rename('irrigated_pixels').reduceRegion({ reducer: ee.Reducer.sum(), geometry: globalExportRegion, scale: 4638, maxPixels: 1e13, tileScale: 4 });
+var preIrrigationMean = natSuit_Fut.updateMask(irrigatedPixelsMask).rename('score').reduceRegion({ reducer: ee.Reducer.mean(), geometry: globalExportRegion, scale: 4638, maxPixels: 1e13, tileScale: 4 });
+var postIrrigationMean = natSuit_Irrig.updateMask(irrigatedPixelsMask).rename('score').reduceRegion({ reducer: ee.Reducer.mean(), geometry: globalExportRegion, scale: 4638, maxPixels: 1e13, tileScale: 4 });
+
+var irrigationImpactDict = ee.Dictionary({
+  'Pixels_Needing_Irrigation': irrigatedPixelCount.get('irrigated_pixels'),
+  'Mean_Score_Before_Irrigation': preIrrigationMean.get('score'),
+  'Mean_Score_After_Irrigation': postIrrigationMean.get('score')
+});
+var irrigationImpactFC = ee.FeatureCollection([ee.Feature(null, irrigationImpactDict)]);
+Export.table.toDrive({ collection: irrigationImpactFC, description: 'Coffee_Irrigated_Pixels_Specific_Impact', folder: 'Thesis_Exports', fileFormat: 'CSV' });
+
+// ---------------------------------------------------------
+// I. FAST STATS: FUTURE VS IRRIGATED QUALITY & MEANS (CSV)
+// ---------------------------------------------------------
+var irrigClassified = classifySuitability(natSuit_Irrig).rename('irrig_class');
+var irrigHistogram = irrigClassified.reduceRegion({ reducer: ee.Reducer.frequencyHistogram(), geometry: globalExportRegion, scale: 4638, maxPixels: 1e13, tileScale: 4 });
+var irrigMean = natSuit_Irrig.rename('suitability_score').reduceRegion({ reducer: ee.Reducer.mean(), geometry: globalExportRegion, scale: 4638, maxPixels: 1e13, tileScale: 4 });
+
+var irrigGroupedInput = natSuit_Irrig.rename('score').addBands(irrigClassified);
+var irrigGroupedOutput = irrigGroupedInput.reduceRegion({ reducer: ee.Reducer.mean().group({groupField: 1, groupName: 'class'}), geometry: globalExportRegion, scale: 4638, maxPixels: 1e13, tileScale: 4 });
+var irrigBucketMeans = formatGroups(irrigGroupedOutput.get('groups'));
+
+var futureVsIrrigStatsDict = ee.Dictionary({
+  'Future_Mean_Score_Overall': futMean.get('suitability_score'), 
+  'Irrigated_Mean_Score_Overall': irrigMean.get('suitability_score'),
+  
+  'Future_Mean_Score_Low_1': futBucketMeans.get('1'),
+  'Future_Mean_Score_Avg_2': futBucketMeans.get('2'),
+  'Future_Mean_Score_AbvAvg_3': futBucketMeans.get('3'),
+  'Future_Mean_Score_High_4': futBucketMeans.get('4'),
+  'Irrigated_Mean_Score_Low_1': irrigBucketMeans.get('1'),
+  'Irrigated_Mean_Score_Avg_2': irrigBucketMeans.get('2'),
+  'Irrigated_Mean_Score_AbvAvg_3': irrigBucketMeans.get('3'),
+  'Irrigated_Mean_Score_High_4': irrigBucketMeans.get('4'),
+
+  'Future_Pixels_Low_1': ee.Dictionary(futHistogram.get('fut_class')).get('1'),
+  'Future_Pixels_Avg_2': ee.Dictionary(futHistogram.get('fut_class')).get('2'),
+  'Future_Pixels_AbvAvg_3': ee.Dictionary(futHistogram.get('fut_class')).get('3'),
+  'Future_Pixels_High_4': ee.Dictionary(futHistogram.get('fut_class')).get('4'),
+  'Irrigated_Pixels_Low_1': ee.Dictionary(irrigHistogram.get('irrig_class')).get('1'),
+  'Irrigated_Pixels_Avg_2': ee.Dictionary(irrigHistogram.get('irrig_class')).get('2'),
+  'Irrigated_Pixels_AbvAvg_3': ee.Dictionary(irrigHistogram.get('irrig_class')).get('3'),
+  'Irrigated_Pixels_High_4': ee.Dictionary(irrigHistogram.get('irrig_class')).get('4')
+});
+
+var futureVsIrrigStatsFC = ee.FeatureCollection([ee.Feature(null, futureVsIrrigStatsDict)]);
+
+Export.table.toDrive({ collection: futureVsIrrigStatsFC, description: 'Coffee_Future_vs_Irrigated_Quality_Shifts', folder: 'Thesis_Exports', fileFormat: 'CSV' });
+
+
+// ==============================================================================
+// --- 8. LIMITING FACTOR ANALYSIS ---
+// ==============================================================================
+
+// Helper function to find the index of the lowest score (the limiting factor)
+var getLimitingFactor = function(stack) {
+  return stack.multiply(-1)
+              .toArray()
+              .arrayArgmax()
+              .arrayGet([0])
+              .add(1)
+              .rename('limiting_factor_index');
+};
+
+// 1. BASELINE Limiting Factor
+var baselineFactors = ee.Image([
+  suitSoil, suitSlope, suitTexture, suitPH, 
+  suitTempAnn_Base, suitTempMin_Base, suitPrecip_Base, suitDrySeason_Base, suitRH
+]).toFloat();
+var baselineLimiting = getLimitingFactor(baselineFactors).updateMask(exportMask);
+
+// 2. FUTURE Limiting Factor
+var futureFactors = ee.Image([
+  suitSoil, suitSlope, suitTexture, suitPH, 
+  suitTempAnn_Fut, suitTempMin_Fut, suitPrecip_Fut, suitDrySeason_Fut, suitRH
+]).toFloat();
+var futureLimiting = getLimitingFactor(futureFactors).updateMask(exportMask);
+
+// 3. IRRIGATED Limiting Factor
+var irrigatedFactors = ee.Image([
+  suitSoil, suitSlope, suitTexture, suitPH, 
+  suitTempAnn_Fut, suitTempMin_Fut, suitPrecip_Irrig, suitDrySeason_Irrig, suitRH
+]).toFloat();
+var irrigatedLimiting = getLimitingFactor(irrigatedFactors).updateMask(exportMask);
+
+
+// --- VISUALIZATION ---
+// Note: Classes are now 1-9. 
+// 1: Soil Depth | 2: Slope | 3: Texture | 4: pH | 5: Temp Annual 
+// 6: Temp Min | 7: Precip Annual | 8: Dry Season | 9: Relative Humidity
+
+var limitPalette = [
+  '#8dd3c7', // 1: Soil Depth
+  '#ffffb3', // 2: Slope
+  '#bebada', // 3: Texture
+  '#fb8072', // 4: pH
+  '#80b1d3', // 5: Temp Annual
+  '#fdb462', // 6: Temp Min
+  '#b3de69', // 7: Precip Annual
+  '#fccde5', // 8: Dry Season
+  '#d9d9d9'  // 9: Relative Humidity
+];
+
+// Visualization min updated to 1, max to 9
+Map.addLayer(baselineLimiting, {min: 1, max: 9, palette: limitPalette}, '6. Limiting Factor (Baseline)', false);
+Map.addLayer(futureLimiting, {min: 1, max: 9, palette: limitPalette}, '7. Limiting Factor (Future)', false);
+Map.addLayer(irrigatedLimiting, {min: 1, max: 9, palette: limitPalette}, '8. Limiting Factor (Irrigated)', false);
+
+
+// --- EXPORTS ---
+// Using .unmask(0) right before the export explicitly forces the ocean/masked areas
+// to equal 0, making it incredibly easy to assign 0 as NoData/Transparent in your GIS.
+Export.image.toDrive({ 
+  image: baselineLimiting.unmask(0).byte(), 
+  description: 'Coffee_Baseline_Limiting_Factor', 
+  folder: 'Thesis_Exports', scale: 4638, crs: 'EPSG:4326', region: globalExportRegion, maxPixels: 1e13, fileFormat: 'GeoTIFF'
+});
+
+Export.image.toDrive({ 
+  image: futureLimiting.unmask(0).byte(), 
+  description: 'Coffee_Future_Limiting_Factor', 
+  folder: 'Thesis_Exports', scale: 4638, crs: 'EPSG:4326', region: globalExportRegion, maxPixels: 1e13, fileFormat: 'GeoTIFF'
+});
+
+Export.image.toDrive({ 
+  image: irrigatedLimiting.unmask(0).byte(), 
+  description: 'Coffee_Irrigated_Limiting_Factor', 
+  folder: 'Thesis_Exports', scale: 4638, crs: 'EPSG:4326', region: globalExportRegion, maxPixels: 1e13, fileFormat: 'GeoTIFF'
+});
